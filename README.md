@@ -222,9 +222,8 @@ Anything only on the VM's disk is lost if the VM is deleted. Save each kind of o
 | What | Where it goes |
 |---|---|
 | Code and notebook changes | GitHub |
-| Quiescent bouts (`.csv`) and the check plot (`.svg`) from trackfly.ipynb | The bucket's `quiescent_bouts/` folder (uploaded by the notebook) |
-| Slot mask and features (`.npy`, `.npz`) from trackfly.ipynb | The bucket's `outputs/` folder (uploaded by the notebook) |
-| Video clips (`.mp4`) | The bucket's `outputs/` folder (upload by hand) |
+| Results from trackfly.ipynb | The bucket's `trackfly_outputs/` folder (uploaded by the notebook) |
+| Video clips (`.mp4`) | The bucket's `trackfly_outputs/` folder (upload by hand) |
 | Original TIFFs | Already in the bucket, never changed |
 
 ### Code changes (GitHub)
