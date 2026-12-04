@@ -4,7 +4,7 @@ __pycache__/
 .ipynb_checkpoints/
 
 # Temporary folder
-temp/
+temp
 
 # Data and large outputs (these live in the bucket)
 *.tif

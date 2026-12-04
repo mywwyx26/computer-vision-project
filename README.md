@@ -29,6 +29,9 @@ https://console.cloud.google.com/storage/browser?organizationId=0&project=cv-pro
   
 All inputs above are in the `inputs` folder. The files titled _0.ome.tif, _1.ome.tif, _2.ome.tif, etc. are one continuous video split into three parts. Resulting TIF files should go in separate folders, such as the `quiescent_bouts` folder for the output of trackfly.ipynb.
 
+To install sam3, open the VM and follow the instructions in SAM3's readme, you should only have to do the install parts: https://github.com/facebookresearch/sam3
+Store the checkpoints and trained weights in the cloud storage, do not push them to git. 
+
 # Accessing the TIFF data
 
 The large TIFF files (~4 GB each) live in a Google Cloud Storage bucket. **Do not download them to your own computer.** Run the code on a VM (section 4), which copies one file at a time from the bucket.
