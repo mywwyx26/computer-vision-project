@@ -29,8 +29,157 @@ https://console.cloud.google.com/storage/browser?organizationId=0&project=cv-pro
   
 All inputs above are in the `inputs` folder. The files titled _0.ome.tif, _1.ome.tif, _2.ome.tif, etc. are one continuous video split into three parts. Resulting TIF files should go in separate folders, such as the `quiescent_bouts` folder for the output of trackfly.ipynb.
 
-To install sam3, open the VM and follow the instructions in SAM3's readme, you should only have to do the install parts: https://github.com/facebookresearch/sam3  
-Store the checkpoints and trained weights in the cloud storage, do not push them to git. Checkpoint is in `cv-project-storage/sam3.1/sam3.1_multiplex.pt`. To use the checkpoint, copy it to local first: `gcloud storage cp gs://cv-project-storage/sam3/sam3.pt /temp/sam3.pt` 
+Store the SAM3 checkpoints and trained weights in the cloud storage, do not push them to git (add `sam3/`, `runs/` and `*.pt` to `.gitignore`).
+
+# Fine-tuning SAM3 (train_sam3.py) and using the result
+
+Folder layout (all in the main folder of the repo):
+
+```
+train_sam3.py
+predict_sam3.py
+sam3/                        <- the full SAM3 repository (git clone, not committed to this repo)
+lab resources/annotations/   <- COCO JSON files (train + validation)
+lab resources/images/        <- the images
+```
+
+SAM3 only trains on an NVIDIA GPU, so run everything in this section on a GPU VM (section A), not on your own computer.
+
+## A. Get a Google Cloud GPU VM
+
+**1. GPU quota (one-time, a new project usually has 0).** In the Cloud Console go to *IAM & Admin → Quotas & System Limits*, filter for `GPUs (all regions)` and for the GPU type in `us-central1` (for example `NVIDIA L4 GPUs` or `NVIDIA A100 GPUs`), and request a limit of 1 for each. Approval can take minutes to days. GPUs are not available on a free-trial account until it is upgraded to a paid one.
+
+**2. Pick a machine.** SAM3 is large (~850M parameters). An A100 40 GB (`a2-highgpu-1g`) is the safe choice. An L4 24 GB (`g2-standard-8`) is cheaper but may run out of memory. G2/A2 machine types already include their GPU, so no `--accelerator` flag is needed.
+
+**3. Find a Deep Learning VM image with NVIDIA drivers.** SAM3 needs CUDA 12.6 or newer, so choose a `common-cu128` (or newer) family:
+
+```bash
+gcloud compute images list --project=deeplearning-platform-release --format="value(family)" | sort -u | grep cu12
+```
+
+**4. Create the VM** (same region as the bucket, your name in the VM name; replace `IMAGE_FAMILY`):
+
+```bash
+gcloud compute instances create sam3-gpu-YOURNAME \
+  --zone=us-central1-a \
+  --machine-type=g2-standard-8 \
+  --image-family=IMAGE_FAMILY --image-project=deeplearning-platform-release \
+  --maintenance-policy=TERMINATE \
+  --boot-disk-size=200GB \
+  --scopes=https://www.googleapis.com/auth/devstorage.read_write \
+  --metadata=install-nvidia-driver=True
+```
+
+For an A100 use `--machine-type=a2-highgpu-1g`. If the zone has no free GPUs, try `us-central1-b` or `-c`. Connect the same way as for the CPU VM below (`gcloud compute config-ssh` + VS Code Remote-SSH, or `gcloud compute ssh sam3-gpu-YOURNAME --zone=us-central1-a`) and check the GPU:
+
+```bash
+nvidia-smi
+```
+
+**5. Set up the project on the VM** (Python 3.12 is required by SAM3):
+
+```bash
+git clone https://github.com/mywwyx26/computer-vision-project.git
+cd computer-vision-project
+git clone https://github.com/facebookresearch/sam3.git        # the sam3/ folder
+
+curl -LsSf https://astral.sh/uv/install.sh | sh && source ~/.bashrc
+uv venv --python 3.12 .venv && source .venv/bin/activate
+uv pip install torch==2.10.0 torchvision --index-url https://download.pytorch.org/whl/cu128   # use the torch line from sam3/README.md if it has changed
+cd sam3 && uv pip install -e ".[train]" && cd ..
+uv pip install pycocotools pyyaml pillow
+```
+
+**6. Get the data and the checkpoint.** Upload `lab resources` to the bucket once from your own computer, then pull it on the VM:
+
+```bash
+gcloud storage cp -r "lab resources" gs://cv-project-storage/lab_resources/      # on your computer, once
+gcloud storage cp -r gs://cv-project-storage/lab_resources "lab resources"        # on the VM
+mkdir -p temp && gcloud storage cp gs://cv-project-storage/sam3/sam3.pt temp/sam3.pt
+```
+
+Use `sam3/sam3.pt`. The `sam3.1/sam3.1_multiplex.pt` file belongs to the SAM 3.1 video-tracking release and is not the image model that `train_sam3.py` fine-tunes. (The path is `temp/sam3.pt`, relative to the repo, not `/temp/`.) Alternatively skip the copy, run `hf auth login` after accepting the licence on the SAM3 Hugging Face page, and leave out `--checkpoint`.
+
+## B. Train
+
+Check the data first (no GPU needed, writes cleaned JSONs and the config, trains nothing):
+
+```bash
+python train_sam3.py \
+  --train-json "lab resources/annotations/train.json" \
+  --val-json   "lab resources/annotations/val.json" \
+  --images     "lab resources/images" \
+  --out-dir runs/fly_parts --checkpoint temp/sam3.pt --dry-run
+```
+
+Then a very short test, then the real run. Use `tmux` so training keeps going if your SSH connection drops:
+
+```bash
+tmux new -s train          # reattach later with: tmux attach -t train
+
+python train_sam3.py ... --out-dir runs/fly_test --checkpoint temp/sam3.pt --num-train-images 5 --epochs 1
+python train_sam3.py ... --out-dir runs/fly_parts --checkpoint temp/sam3.pt --epochs 20
+```
+
+(`...` = the same `--train-json/--val-json/--images` arguments as above.)
+
+- Category names in the JSON (leg, head, abdomen, thorax) are the text prompts the model learns.
+- The script sets `iscrowd` to 0 in its cleaned copies. Your annotations are all marked `iscrowd: 1`, which SAM3's trainer would silently discard. The original JSONs are not changed.
+- Re-running with the same `--out-dir` resumes from the latest checkpoint.
+- Out of memory: use an A100, or lower `--workers`. If your GPU has no bfloat16 support (T4), add `--amp-dtype float16`.
+- Watch progress with `tensorboard --logdir runs/fly_parts/tensorboard` (forward port 6006 in VS Code), or read `runs/fly_parts/logs/`.
+- Checkpoints are in `runs/fly_parts/checkpoints/` (`checkpoint.pt` is the latest, `checkpoint_5.pt` etc. are kept every `--save-freq` epochs).
+
+Save the result to the bucket, not git, before stopping the VM:
+
+```bash
+gcloud storage cp -r runs/fly_parts/checkpoints gs://cv-project-storage/sam3_runs/fly_parts/
+gcloud compute instances stop sam3-gpu-YOURNAME --zone=us-central1-a     # run from your own computer or the VM
+```
+
+A GPU VM costs money for every minute it is running, so stop it when training is done.
+
+## C. Use the trained model
+
+On a GPU VM (set up as in A.5), fetch the checkpoint and run `predict_sam3.py` on images:
+
+```bash
+gcloud storage cp gs://cv-project-storage/sam3_runs/fly_parts/checkpoints/checkpoint.pt temp/fly_parts.pt
+
+python predict_sam3.py \
+  --checkpoint temp/fly_parts.pt \
+  --images "lab resources/images" \
+  --prompts leg,head,abdomen,thorax \
+  --out-dir predictions --threshold 0.5
+```
+
+This writes `predictions/overlays/` (images with coloured masks and boxes), `predictions/results.json` (per detection: category, score, box, RLE mask) and `predictions/counts.csv`. Lower `--threshold` to find more objects, raise it to remove false detections.
+
+To use it in your own code:
+
+```python
+import sys, torch
+sys.path.insert(0, "sam3")                       # the repo folder, so `import sam3` is the real package
+from PIL import Image
+from sam3.model_builder import build_sam3_image_model
+from sam3.model.sam3_image_processor import Sam3Processor
+
+model = build_sam3_image_model(bpe_path="sam3/sam3/assets/bpe_simple_vocab_16e6.txt.gz",
+                               checkpoint_path=None, load_from_HF=False)
+sd = torch.load("temp/fly_parts.pt", map_location="cpu", weights_only=False)["model"]
+print(model.load_state_dict(sd, strict=False))   # should report (almost) no missing keys
+model.eval()
+
+processor = Sam3Processor(model, confidence_threshold=0.5)
+state = processor.set_image(Image.open("some_frame.png").convert("RGB"))
+out = processor.set_text_prompt(prompt="leg", state=state)
+masks, boxes, scores = out["masks"], out["boxes"], out["scores"]   # one entry per detected leg
+```
+
+Notes:
+- The prompt must be one of the trained category names; the model learned them as text.
+- SAM3 resizes every image to 1008x1008 internally, but keep new images looking like the training images (same camera, same scale, same colour/greyscale).
+- For the TIFF movies, read a frame with `tifffile` (see below), convert it to an 8-bit RGB PIL image, and pass it to `processor.set_image`.
 
 # Accessing the TIFF data
 
@@ -151,7 +300,7 @@ gcloud storage cp temp/clip_500.mp4 gs://cv-project-storage/outputs/
 
 ## 4. Running on a VM (for heavy processing)
 
-A VM in the same region as the bucket reads the files fast and with no download fees. You edit in VS Code on your computer, and the code runs on the VM.
+A VM in the same region as the bucket reads the files fast and with no download fees. You edit in VS Code on your computer, and the code runs on the VM. (For SAM3 training use the GPU VM from the SAM3 section above instead.)
 
 ### One-time (admin)
 
@@ -227,6 +376,7 @@ Anything only on the VM's disk is lost if the VM is deleted. Save each kind of o
 | Code and notebook changes | GitHub |
 | Results from trackfly.ipynb | The bucket's `trackfly_outputs/` folder (uploaded by the notebook) |
 | Video clips (`.mp4`) | The bucket's `trackfly_outputs/` folder (upload by hand) |
+| SAM3 checkpoints and trained weights | The bucket's `sam3_runs/` folder (never git) |
 | Original TIFFs | Already in the bucket, never changed |
 
 ### Code changes (GitHub)
@@ -243,7 +393,7 @@ git push
 
 If `git push` asks for a password, use VS Code's **Source Control** panel (it can sign in with your GitHub account), or run `sudo apt install gh` and then `gh auth login`.
 
-Run `git status` before committing to check what is about to be added. `temp/`, `*.mp4` and `*.npz` must be in `.gitignore`.
+Run `git status` before committing to check what is about to be added. `temp/`, `*.mp4`, `*.npz`, `*.pt`, `runs/` and `sam3/` must be in `.gitignore`.
 
 ### Notebook outputs (plots)
 
@@ -264,7 +414,7 @@ gcloud storage cp temp/clip_500.mp4 gs://cv-project-storage/outputs/
 
 ### Before deleting a VM
 
-Make sure `git status` shows nothing uncommitted and that any results you want are in the bucket (`quiescent_bouts/` and `outputs/`). The notebook uploads the CSV, plot, slot mask and features itself, but video clips need to be uploaded by hand. The VM's disk is destroyed when the VM is deleted. Stopping a VM keeps its disk.
+Make sure `git status` shows nothing uncommitted and that any results you want are in the bucket (`quiescent_bouts/`, `outputs/` and `sam3_runs/`). The notebook uploads the CSV, plot, slot mask and features itself, but video clips and SAM3 checkpoints need to be uploaded by hand. The VM's disk is destroyed when the VM is deleted. Stopping a VM keeps its disk.
 
 ## Troubleshooting
 
@@ -276,3 +426,7 @@ Make sure `git status` shows nothing uncommitted and that any results you want a
 | `403` when writing from a VM created earlier | Stop the VM, run `gcloud compute instances set-service-account tiff-vm-YOURNAME --zone=us-central1-a --scopes=https://www.googleapis.com/auth/devstorage.read_write`, then start it again. |
 | VM not listed in Remote-SSH | Re-run `gcloud compute config-ssh`, and make sure the VM is running. |
 | Very slow reads, or the notebook seems stuck | Don't read the file over the network. Copy it to local disk first (section 3). |
+| GPU VM creation fails with a quota or "resource not available" error | Request GPU quota (SAM3 section A.1) or try another zone in `us-central1`. |
+| `no GPU found` from `train_sam3.py` | You are not on the GPU VM, or the driver is missing: run `nvidia-smi`. |
+| `CUDA out of memory` while training | Use an A100 VM (`a2-highgpu-1g`); close other GPU processes. |
+| `SAM3 repository not found` | Clone it next to `train_sam3.py` (`git clone https://github.com/facebookresearch/sam3.git`) or pass `--sam3-repo`. |
