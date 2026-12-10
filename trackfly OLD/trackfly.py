@@ -6,7 +6,7 @@ from scipy import ndimage
 
 start = time.perf_counter()
 
-file_path = "C:\\Users\\megan\\flies\\comp vision\\_1_MMStack_Default.ome.tif"
+file_path = "_1_MMStack_Default.ome.tif"
 output_file = f'output{os.path.basename(file_path)}'
 output_graph = f'output{os.path.basename(file_path)[:-8]}.svg'
 
